@@ -1,6 +1,8 @@
 import Foundation
 
 enum CampusProjection {
+    private static let schoolEveningTimes = [11: "19:00-19:40", 12: "19:45-20:25", 13: "20:30-21:10"]
+
     struct Item {
         let name: String
         let detail: String
@@ -84,16 +86,24 @@ enum CampusProjection {
         let from = rules["summerFrom"] as? String ?? "05-01"
         let to = rules["summerTo"] as? String ?? "09-30"
         let summer = from <= to ? (monthDay >= from && monthDay <= to) : (monthDay >= from || monthDay <= to)
-        let seasonal = rules[summer ? "summerTimes" : "winterTimes"] as? String ?? ""
+        let seasonal = (rules[summer ? "summerTimes" : "winterTimes"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let raw = seasonal.isEmpty ? rules["officialTimes"] as? String ?? "" : seasonal
         let rows = raw.components(separatedBy: CharacterSet(charactersIn: "\n,，")).map {
             $0.trimmingCharacters(in: .whitespacesAndNewlines)
         }.filter { !$0.isEmpty }
         let periods = normalizeTimes(rows).split(separator: "\n")
+        let useSchoolTimes = seasonal.isEmpty && !rows.isEmpty
 
         func sectionTime(_ section: Int, end: Bool) -> Date? {
-            guard section > 0, section <= periods.count else { return nil }
-            let stamp = end ? periods[section - 1].suffix(5) : periods[section - 1].prefix(5)
+            let timeRange: String
+            if useSchoolTimes, let evening = schoolEveningTimes[section] {
+                timeRange = evening
+            } else {
+                guard section > 0, section <= periods.count else { return nil }
+                timeRange = String(periods[section - 1])
+            }
+            let stamp = end ? timeRange.suffix(5) : timeRange.prefix(5)
             let parts = stamp.split(separator: ":").compactMap { Int($0) }
             guard parts.count == 2 else { return nil }
             return cal.date(bySettingHour: parts[0], minute: parts[1], second: 0, of: day)

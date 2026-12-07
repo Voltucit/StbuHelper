@@ -55,10 +55,16 @@
     const from = settings.summerFrom || '05-01', to = settings.summerTo || '09-30';
     return (from <= to ? mmdd >= from && mmdd <= to : mmdd >= from || mmdd <= to) ? 'summer' : 'winter';
   }
+  const schoolEveningTimes = ['19:00-19:40', '19:45-20:25', '20:30-21:10'];
   function periodTimes(settings, date = new Date()) {
-    const raw = settings[season(settings, date) + 'Times'] || settings.officialTimes;
+    const seasonal = (settings[season(settings, date) + 'Times'] || '').trim();
+    const raw = seasonal || settings.officialTimes;
     if (!raw) return [];
-    return raw.split(/[\n,，]+/).map(line => line.trim()).filter(Boolean).map((line, index) => {
+    const rows = raw.split(/[\n,，]+/).map(line => line.trim()).filter(Boolean);
+    if (!seasonal && rows.length) {
+      schoolEveningTimes.forEach((time, index) => { rows[10 + index] = time; });
+    }
+    return rows.map((line, index) => {
       if (!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(line) || line.slice(0, 5) >= line.slice(6)) throw new Error('作息请每行填写 08:30-09:15 这样的时间');
       return { section: index + 1, start: line.slice(0, 5), end: line.slice(6) };
     });

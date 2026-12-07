@@ -23,6 +23,21 @@ test('冬夏作息支持跨年日期区间', () => {
   assert.deepEqual(model.periodTimes({}), []);
   assert.throws(() => model.periodTimes({ summerTimes: '09:30-09:00' }, new Date(2026, 5, 2)));
 });
+test('学校晚课按第 11 至 13 节校正，保留自定义作息', () => {
+  const daytime = Array(10).fill('08:20-09:00');
+  const cached = [...daytime, '19:10-19:50', '19:55-20:35'].join('\n');
+  const winter = new Date(2026, 11, 7);
+  const periods = model.periodTimes({ officialTimes: cached }, winter);
+  assert.deepEqual(periods.slice(9), [
+    { section: 10, start: '08:20', end: '09:00' },
+    { section: 11, start: '19:00', end: '19:40' },
+    { section: 12, start: '19:45', end: '20:25' },
+    { section: 13, start: '20:30', end: '21:10' }
+  ]);
+  const custom = model.periodTimes({ officialTimes: cached, winterTimes: cached }, winter);
+  assert.equal(custom[10].start, '19:10');
+  assert.equal(custom.length, 12);
+});
 test('同课重复成绩不重复累计学分，未通过不计入', () => {
   assert.deepEqual(model.creditSummary([{name:'数学',score:'80',credits:4},{name:'数学',score:'90',credits:4},{name:'英语',score:'59',credits:2},{name:'体育',score:'合格',credits:1}]), { credits: 5, count: 2 });
 });

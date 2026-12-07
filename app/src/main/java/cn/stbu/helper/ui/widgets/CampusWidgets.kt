@@ -60,6 +60,7 @@ object CampusWidgets {
     private val zone = ZoneId.of("Asia/Shanghai")
     private val clock = DateTimeFormatter.ofPattern("HH:mm").withZone(zone)
     private val period = Regex("([01]\\d|2[0-3]):([0-5]\\d)-([01]\\d|2[0-3]):([0-5]\\d)")
+    private val schoolEveningTimes = mapOf(11 to "19:00-19:40", 12 to "19:45-20:25", 13 to "20:30-21:10")
     private data class Item(val name: String, val detail: String, val whenAt: Instant)
     private data class CourseSlot(val item: Item, val end: Instant?)
 
@@ -181,12 +182,14 @@ object CampusWidgets {
         val to = settings.optString("summerTo").ifBlank { "09-30" }
         val mmdd = date.toString().takeLast(5)
         val summer = if (from <= to) mmdd in from..to else mmdd >= from || mmdd <= to
-        val times = settings.optString(if (summer) "summerTimes" else "winterTimes")
-            .ifBlank { settings.optString("officialTimes") }.split(Regex("[\\n,，]+"))
+        val seasonal = settings.optString(if (summer) "summerTimes" else "winterTimes").trim()
+        val times = seasonal.ifEmpty { settings.optString("officialTimes") }.split(Regex("[\\n,，]+"))
             .map(String::trim).filter(String::isNotBlank)
+        val useSchoolTimes = seasonal.isEmpty() && times.isNotEmpty()
 
         fun atSection(section: Int, end: Boolean): Instant? {
-            val match = times.getOrNull(section - 1)?.let(period::matchEntire) ?: return null
+            val timeRange = (if (useSchoolTimes) schoolEveningTimes[section] else null) ?: times.getOrNull(section - 1)
+            val match = timeRange?.let(period::matchEntire) ?: return null
             val index = if (end) 3 else 1
             val time = LocalTime.of(match.groupValues[index].toInt(), match.groupValues[index + 1].toInt())
             return date.atTime(time).atZone(zone).toInstant()
