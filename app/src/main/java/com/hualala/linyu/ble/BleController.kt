@@ -11,14 +11,13 @@ import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
 import com.hualala.linyu.utils.AppLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.suspendCancellableCoroutine
+import android.os.SystemClock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
 
 /** 连接结果。**必须区分「连上了但不是水控设备」**——见 [NoService] */
 sealed interface BleConnectResult {
@@ -42,6 +41,156 @@ sealed interface BleConnectResult {
 
 enum class RateWriteResult { NOT_SENT, CONFIRMED, UNCONFIRMED }
 
+internal enum class GattPhase { CONNECTING, DISCOVERING, SUBSCRIBING, READY, DISCONNECTING, DISCONNECTED, UNCONFIRMED }
+
+internal data class MeterObservation(val mac: String, val phase: GattPhase, val reading: DeviceQueryState?, val issue: MeterReadIssue?)
+
+/** Each connectGatt call owns its callbacks, replies and disconnect confirmation. */
+@SuppressLint("MissingPermission")
+internal class MeterGattLink(val mac: String) {
+    @Volatile var phase = GattPhase.CONNECTING
+        private set
+    val setup = CompletableDeferred<BleConnectResult>()
+    private val connectionCallback = CompletableDeferred<Unit>()
+    val disconnected = CompletableDeferred<Unit>()
+    @Volatile var gatt: BluetoothGatt? = null
+    @Volatile var writeChar: BluetoothGattCharacteristic? = null
+    @Volatile var writeSignal: CompletableDeferred<Boolean>? = null
+    val handshake = MeterHandshake()
+    @Volatile var readIssue: MeterReadIssue? = null
+    private var exchange: Exchange? = null
+    private val notifications = MeterNotifications()
+    private var needsStatusRead = false
+    @Volatile var readingRevision = 0L
+        private set
+
+    class Exchange(val command: Int) {
+        @Volatile var sawInvalidFrame = false
+        val reply = CompletableDeferred<ByteArray?>()
+        var armed = false
+    }
+
+    @Synchronized fun snapshot(now: Long): MeterObservation =
+        MeterObservation(mac, phase, if (phase == GattPhase.READY) handshake.reading(now) else null, readIssue)
+
+    @Synchronized fun beginDiscovery(): Boolean {
+        if (phase != GattPhase.CONNECTING) return false
+        phase = GattPhase.DISCOVERING
+        connectionCallback.complete(Unit)
+        return true
+    }
+
+    @Synchronized fun beginSubscription(): Boolean {
+        if (phase != GattPhase.DISCOVERING) return false
+        phase = GattPhase.SUBSCRIBING
+        return true
+    }
+
+    @Synchronized fun finishSetup(result: BleConnectResult) {
+        if (setup.isCompleted) return
+        if (result == BleConnectResult.Ready) {
+            if (phase != GattPhase.SUBSCRIBING) return
+            phase = GattPhase.READY
+        }
+        setup.complete(result)
+        connectionCallback.complete(Unit)
+    }
+
+    suspend fun awaitSetup(connectionMs: Long, subscriptionMs: Long): BleConnectResult {
+        if (withTimeoutOrNull(connectionMs) { connectionCallback.await() } == null)
+            return BleConnectResult.Failed("等待水表蓝牙连接超时，请靠近后重试")
+        return withTimeoutOrNull(subscriptionMs) { setup.await() }
+            ?: BleConnectResult.Failed("水控服务发现或通知订阅超时，请重新读取")
+    }
+
+    @Synchronized fun beginExchange(command: Int): Exchange? {
+        if (phase != GattPhase.READY || exchange != null) return null
+        return Exchange(command).also { exchange = it }
+    }
+
+    @Synchronized fun arm(request: Exchange) {
+        if (exchange === request) {
+            notifications.reset()
+            request.armed = true
+        }
+    }
+
+    @Synchronized fun receive(bytes: ByteArray, onUnsolicited: (Int) -> Unit = {}): Boolean {
+        if (phase != GattPhase.READY) return false
+        val pending = exchange
+        var wakeReader = false
+        val invalid = notifications.receive(bytes) frame@{ cmd, payload ->
+            if (pending != null && pending.armed && pending.command == cmd) {
+                pending.reply.complete(payload)
+            } else {
+                onUnsolicited(cmd)
+                if (payload.firstOrNull() != 0x80.toByte() ||
+                    (cmd != BleController.CMD_CLOSE && cmd != BleController.CMD_COLLECT)) return@frame
+                // Unsolicited records have no local request identity. Only wake the status reader.
+                if (!needsStatusRead) wakeReader = true
+                needsStatusRead = true
+                readingRevision++
+                handshake.invalidate()
+            }
+        }
+        if (invalid && pending?.armed == true) pending.sawInvalidFrame = true
+        return wakeReader
+    }
+
+    @Synchronized fun takeStatusHint(): Boolean {
+        val needed = needsStatusRead
+        needsStatusRead = false
+        return needed
+    }
+
+    @Synchronized fun endExchange(request: Exchange) {
+        if (exchange === request) exchange = null
+    }
+
+    @Synchronized fun observe(reading: DeviceQueryState?, revision: Long): DeviceQueryState? {
+        if (phase != GattPhase.READY || revision != readingRevision) return null
+        handshake.observe(reading, SystemClock.elapsedRealtime())
+        return reading
+    }
+
+    @Synchronized fun consumeIdle(expected: DeviceQueryState, now: Long): Boolean {
+        val reading = handshake.reading(now)
+        if (phase != GattPhase.READY || reading != expected || MeterUse.from(reading) != MeterUse.IDLE) return false
+        handshake.invalidate()
+        return true
+    }
+
+    @Synchronized fun beginDisconnect(): Boolean {
+        if (phase == GattPhase.DISCONNECTED || phase == GattPhase.DISCONNECTING || phase == GattPhase.UNCONFIRMED) return false
+        phase = GattPhase.DISCONNECTING
+        endIo()
+        return true
+    }
+
+    @Synchronized fun confirmDisconnected() {
+        phase = GattPhase.DISCONNECTED
+        endIo()
+        releaseGatt()
+        disconnected.complete(Unit)
+    }
+
+    @Synchronized fun releaseGatt() {
+        if (phase == GattPhase.DISCONNECTING) phase = GattPhase.UNCONFIRMED
+        runCatching { gatt?.close() }
+        gatt = null
+        writeChar = null
+    }
+
+    private fun endIo() {
+        setup.complete(BleConnectResult.Failed("蓝牙连接已中断"))
+        connectionCallback.complete(Unit)
+        writeSignal?.complete(false)
+        handshake.invalidate()
+        exchange?.reply?.complete(null)
+        exchange = null
+    }
+}
+
 /**
  * 蓝牙水表的 GATT 连接管理。
  *
@@ -50,18 +199,7 @@ enum class RateWriteResult { NOT_SENT, CONFIRMED, UNCONFIRMED }
  * `BluetoothScanner` 只负责**发现**设备（拿 MAC）；这个类负责**连接与控制**。
  * 两者互不依赖——已经有 MAC 时直接连即可，不需要再扫一遍。
  *
- * ## 设计：把回调包成挂起函数
- *
- * BLE 的天生形态是回调，直接写业务流程会变成多层嵌套 + 状态标志，
- * 极难维护（参考实现里就有一堆 `xxxInFlight` 布尔量）。
- * 这里把每个操作包成 **suspend 函数**，用 [CompletableDeferred] / [Channel]
- * 等结果，上层就能按顺序写：
- *
- * ```kotlin
- * val st = ble.query() ?: return fail()
- * val rate = api.rateOrder(...) ?: return fail()
- * val result = ble.writeRate(rate)
- * ```
+ * 每个 GATT 客户端独立处理订阅、分片和应答。业务读取同一客户端的有效状态后才可启动。
  *
  * ## 协议要点（详见 [BleFrame]）
  *
@@ -79,7 +217,7 @@ enum class RateWriteResult { NOT_SENT, CONFIRMED, UNCONFIRMED }
  * 这里只做 `@SuppressLint` 不做检查——权限没给会在系统层抛 SecurityException。
  */
 @SuppressLint("MissingPermission")
-class BleController(private val context: Context) {
+class BleController(private val context: Context, private val onStatusHint: () -> Unit = {}) {
 
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("0000FF00-0000-1000-8000-00805F9B34FB")
@@ -105,29 +243,24 @@ class BleController(private val context: Context) {
         const val DEFAULT_TIMEOUT_MS = 8_000L
     }
 
-    private val adapter: BluetoothAdapter? =
-        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    private val manager = context.getSystemService(BluetoothManager::class.java)
+    private val adapter: BluetoothAdapter? = manager?.adapter
+    @Volatile private var current: MeterGattLink? = null
 
-    private var gatt: BluetoothGatt? = null
-    private var writeChar: BluetoothGattCharacteristic? = null
+    internal fun observedLink(): MeterGattLink? = current?.also { link ->
+        if (link.phase == GattPhase.READY || link.phase == GattPhase.UNCONFIRMED) checkSystemDisconnect(link)
+    }
 
-    /** 收到的帧（cmd to payload）。用 Channel 而非回调，上层可以直接 await */
-    private val incoming = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
+    internal fun readyLink(mac: String): MeterGattLink? =
+        observedLink()?.takeIf { it.mac == normalizeMac(mac) && it.phase == GattPhase.READY }
 
-    /** 累积收到的字节，按 `0x0A` 切帧——一帧可能分多次通知到达 */
-    private val rxBuf = java.io.ByteArrayOutputStream()
-
-    private var connectSignal: CompletableDeferred<Boolean>? = null
-    private var notifySignal: CompletableDeferred<Boolean>? = null
-    private var writeSignal: CompletableDeferred<Boolean>? = null
-
-    @Volatile private var ready = false
-
-    /** 本次连接是否遇到「连上了但没水控服务」——用于区分设备类型猜错的场景 */
-    @Volatile private var sawNoService = false
-
-    val isReady: Boolean get() = ready
-    val isBluetoothOn: Boolean get() = adapter?.isEnabled == true
+    private fun checkSystemDisconnect(link: MeterGattLink) {
+        val state = try {
+            val device = link.gatt?.device ?: adapter?.getRemoteDevice(link.mac) ?: return
+            manager?.getConnectionState(device, BluetoothProfile.GATT)
+        } catch (_: SecurityException) { null }
+        if (state == BluetoothProfile.STATE_DISCONNECTED) link.confirmDisconnected()
+    }
 
     // ════════════════════════════════════════════
     //  连接
@@ -163,7 +296,7 @@ class BleController(private val context: Context) {
      * ⚠️ 只有返回 [BleConnectResult.Ready] 才能发命令。刚 connected 就写，
      * 特征还没拿到，会静默失败（`writeCharacteristic` 返回 false，但很容易被忽略）。
      */
-    suspend fun connect(mac: String, timeoutMs: Long = 15_000L): BleConnectResult {
+    suspend fun connect(mac: String, timeoutMs: Long = 20_000L): BleConnectResult {
         val a = adapter ?: return BleConnectResult.Failed("本机没有蓝牙适配器")
         if (!a.isEnabled) return BleConnectResult.Failed("蓝牙未开启")
 
@@ -179,45 +312,56 @@ class BleController(private val context: Context) {
             return BleConnectResult.Failed("设备地址无效")
         }
 
-        // 先清干净，避免上一次的残留状态影响这一次
-        disconnect()
-        ready = false
-        sawNoService = false
-        val notifyDone = CompletableDeferred<Boolean>()
-        notifySignal = notifyDone
-
+        // Android's device-wide GATT status may include another app. Release our old handle;
+        // a fresh client must complete its own subscription and meter handshake.
+        current?.let { disconnect(it) }
+        val link = MeterGattLink(normalized)
+        current = link
+        WaterBleDiagnostics.event("connect", "requested")
+        var ready = false
         return try {
-            withTimeout(timeoutMs) {
-                gatt = device.connectGatt(context, false, callback)
-                // 等「通知已开启」——这才是真正可用的时刻
-                if (notifyDone.await()) BleConnectResult.Ready
-                else if (sawNoService) BleConnectResult.NoService
-                else BleConnectResult.Failed("连接中断")
+            synchronized(link) {
+                link.gatt = device.connectGatt(context, false, callback(link))
+                if (link.gatt == null) link.confirmDisconnected()
             }
-        } catch (_: TimeoutCancellationException) {
-            AppLogger.w("BLE 连接超时（${timeoutMs}ms）：$mac")
-            // 超时前如果已经发现「没有水控服务」，也算 NoService
-            if (sawNoService) BleConnectResult.NoService
-            else BleConnectResult.Failed("连接超时，请靠近设备后重试")
-        } catch (t: Throwable) {
+            val result = link.awaitSetup(timeoutMs, subscriptionMs = 12_000L)
+            ready = result == BleConnectResult.Ready && link.phase == GattPhase.READY
+            if (result == BleConnectResult.Ready && !ready) BleConnectResult.Failed("蓝牙连接已中断") else result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Exception) {
             AppLogger.e("BLE 连接异常", t)
             BleConnectResult.Failed("蓝牙连接异常")
         } finally {
-            notifySignal = null
-            if (sawNoService || !ready) disconnect()
+            if (!ready) {
+                WaterBleDiagnostics.event("connect", "failed")
+                disconnect(link)
+            }
         }
     }
 
-    fun disconnect() {
-        ready = false
-        runCatching { gatt?.disconnect() }
-        runCatching { gatt?.close() }
-        gatt = null
-        writeChar = null
-        synchronized(rxBuf) { rxBuf.reset() }
-        // 把还挂着的等待都放掉，别让上层协程悬着
-        notifySignal?.takeIf { !it.isCompleted }?.complete(false)
-        writeSignal?.takeIf { !it.isCompleted }?.complete(false)
+    suspend fun disconnect(): Boolean = current?.let { disconnect(it) } ?: true
+
+    suspend fun forgetDevice() {
+        val link = current ?: return
+        try { disconnect(link) } finally { if (current === link) current = null }
+    }
+
+    private suspend fun disconnect(link: MeterGattLink): Boolean {
+        if (link.phase == GattPhase.DISCONNECTED) return true
+        try {
+            if (link.beginDisconnect()) {
+                WaterBleDiagnostics.event("disconnect", "requested")
+                runCatching { link.gatt?.disconnect() }
+            }
+            if (link.gatt != null) withTimeoutOrNull(2_500L) { link.disconnected.await() }
+            if (!link.disconnected.isCompleted) checkSystemDisconnect(link)
+            return link.disconnected.isCompleted.also {
+                WaterBleDiagnostics.event("disconnect", if (it) "confirmed" else "unconfirmed")
+            }
+        } finally {
+            link.releaseGatt()
+        }
     }
 
     // ════════════════════════════════════════════
@@ -234,41 +378,66 @@ class BleController(private val context: Context) {
         data: ByteArray = ByteArray(0),
         replyCmd: Int = cmd,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,
-        onQueued: () -> Unit = {}
+        onQueued: () -> Unit = {},
+        link: MeterGattLink? = current
     ): ByteArray? {
-        if (!ready) { AppLogger.w("BLE 未就绪，丢弃命令 0x${cmd.toString(16)}"); return null }
-
-        // ⚠️ **先清残留、再发命令**——顺序不能反。
-        // 设备会**主动推帧**（上一笔未结算交易的 0x22+0x85，即官方「蓝牙重连自动结算」
-        // 的设备侧机制）。如果先 write 再 drain，写命令与等应答之间的窗口里到达的
-        // 主动推帧会被误当成**本次命令的应答**：2026-09-29 实测，上一笔的消费数据
-        // 被用这一笔的会话上传，服务端对不上账，报 170「签名错误」。
-        drainIncoming()
-
-        if (!write(BleFrame.cmdToWire(cmd, data), onQueued)) return null
-        return try {
-            withTimeout(timeoutMs) {
-                while (true) {
-                    val (got, payload) = incoming.receive()
-                    if (got == replyCmd) return@withTimeout payload
-                    AppLogger.i("BLE 丢弃非期望帧 cmd=0x${got.toString(16)}")
+        val request = link?.beginExchange(replyCmd) ?: run {
+            WaterBleDiagnostics.command(cmd, "not_sent")
+            return null
+        }
+        var queued = false
+        var received = false
+        try {
+            if (!write(link, BleFrame.cmdToWire(cmd, data), {
+                    queued = true
+                    WaterBleDiagnostics.command(cmd, "queued")
+                    onQueued()
+                }, { link.arm(request) })) return null
+            val payload = withTimeoutOrNull(timeoutMs) { request.reply.await() }
+            received = payload != null
+            if (payload != null) WaterBleDiagnostics.command(cmd,
+                if (payload.firstOrNull() == ACK_OK.toByte()) "reply_ok" else "reply_rejected")
+            return payload
+        } finally {
+            if (!received) WaterBleDiagnostics.command(cmd, when {
+                !queued -> "not_sent"
+                request.sawInvalidFrame -> "invalid_frame"
+                link.phase != GattPhase.READY -> "link_lost"
+                else -> "no_reply"
+            })
+            // The protocol has no transaction ID. A late notification or Android write callback
+            // after a timeout must never satisfy a retry of the same command on this client.
+            if (cmd == CMD_QUERY && !received) {
+                link.readIssue = when {
+                    request.sawInvalidFrame -> MeterReadIssue.INVALID_FRAME
+                    link.phase != GattPhase.READY -> MeterReadIssue.LINK_LOST
+                    else -> MeterReadIssue.NO_REPLY
                 }
-                @Suppress("UNREACHABLE_CODE") null
             }
-        } catch (_: TimeoutCancellationException) {
-            AppLogger.w("BLE 等应答超时 cmd=0x${cmd.toString(16)}（${timeoutMs}ms）")
-            null
+            try {
+                if (queued && !received && link.phase == GattPhase.READY) disconnect(link)
+            } finally {
+                link.endExchange(request)
+            }
         }
     }
 
     /** 查询设备状态（`0x23`）。返回 null 表示无有效应答或不支持该载荷格式。 */
     suspend fun query(timeoutMs: Long = DEFAULT_TIMEOUT_MS): DeviceQueryState? {
-        val p = sendAndAwait(CMD_QUERY, data = DeviceQueryParser.requestData(), timeoutMs = timeoutMs)
-            ?: return null
-        return DeviceQueryParser.parse(p).also { state ->
-            // 打长度而不是内容：既够定位问题，也不把账号、MAC 之类写进日志。
-            if (state == null) AppLogger.w("无法解析状态应答：${p.size}B")
+        val link = current ?: return null
+        val revision = link.readingRevision
+        val reply = sendAndAwait(CMD_QUERY, DeviceQueryParser.requestData(), timeoutMs = timeoutMs, link = link)
+        val reading = reply?.let(DeviceQueryParser::parse)
+        if (reply != null) {
+            link.readIssue = when {
+                reply.firstOrNull() != ACK_OK.toByte() -> MeterReadIssue.DEVICE_REJECTED
+                reading == null -> MeterReadIssue.UNSUPPORTED_LAYOUT
+                else -> null
+            }
         }
+        val observed = if (current === link) link.observe(reading, revision) else null
+        WaterBleDiagnostics.event("meter", MeterUse.from(observed).name.lowercase())
+        return observed
     }
 
     /**
@@ -279,18 +448,22 @@ class BleController(private val context: Context) {
      *
      * @param downData 费率包原始字节（由服务端返回的 hex 串解码而来）
      */
-    suspend fun writeRate(downData: ByteArray, timeoutMs: Long = DEFAULT_TIMEOUT_MS): RateWriteResult {
+    internal suspend fun writeRate(link: MeterGattLink, reading: DeviceQueryState, downData: ByteArray, timeoutMs: Long = DEFAULT_TIMEOUT_MS): RateWriteResult {
+        if (current !== link || !link.consumeIdle(reading, SystemClock.elapsedRealtime())) return RateWriteResult.NOT_SENT
         var queued = false
-        val reply = sendAndAwait(CMD_RATE, downData, timeoutMs = timeoutMs, onQueued = { queued = true })
+        val reply = sendAndAwait(CMD_RATE, downData, timeoutMs = timeoutMs, onQueued = { queued = true }, link = link)
         return when {
             !queued -> RateWriteResult.NOT_SENT
-            reply != null && reply.isNotEmpty() && (reply[0].toInt() and 0xFF) == ACK_OK -> RateWriteResult.CONFIRMED
+            reply != null && reply.isNotEmpty() && (reply[0].toInt() and 0xFF) == ACK_OK -> {
+                RateWriteResult.CONFIRMED
+            }
             else -> RateWriteResult.UNCONFIRMED
         }
     }
 
     /** 关阀（`0x22`）。与官方 SDK 一致，传**一个零字节**而不是空载荷。 */
     suspend fun closeValve(timeoutMs: Long = DEFAULT_TIMEOUT_MS): Boolean {
+        current?.handshake?.invalidate()
         val p = sendAndAwait(CMD_CLOSE, data = byteArrayOf(0), timeoutMs = timeoutMs) ?: return false
         return p.isNotEmpty() && (p[0].toInt() and 0xFF) == ACK_OK
     }
@@ -309,14 +482,6 @@ class BleController(private val context: Context) {
         return p.isNotEmpty() && (p[0].toInt() and 0xFF) == ACK_OK
     }
 
-    /** 丢掉还没被取走的帧 */
-    private fun drainIncoming() {
-        while (true) {
-            val r = incoming.tryReceive()
-            if (r.isFailure) break
-            AppLogger.i("BLE 丢弃残留帧 cmd=0x${r.getOrNull()?.first?.toString(16)}")
-        }
-    }
     // ════════════════════════════════════════════
     //  写入（分片）
     // ════════════════════════════════════════════
@@ -328,29 +493,31 @@ class BleController(private val context: Context) {
      * 一帧 HEX 文本动辄上百字节，一次性写只会失败；而连续写不等回执，
      * 设备侧会丢片。
      */
-    private suspend fun write(wire: ByteArray, onQueued: () -> Unit): Boolean {
-        val c = writeChar ?: run { AppLogger.w("BLE 写入失败：特征未就绪"); return false }
-        val g = gatt ?: return false
+    private suspend fun write(link: MeterGattLink, wire: ByteArray, onQueued: () -> Unit, beforeLastChunk: () -> Unit): Boolean {
+        val c = link.writeChar ?: return false
+        val g = link.gatt ?: return false
 
         var offset = 0
         while (offset < wire.size) {
             val len = minOf(CHUNK, wire.size - offset)
             val chunk = wire.copyOfRange(offset, offset + len)
             val signal = CompletableDeferred<Boolean>()
-            writeSignal = signal
+            link.writeSignal = signal
+            if (link.phase != GattPhase.READY) return false
 
             val accepted = try {
+                if (offset + len == wire.size) beforeLastChunk()
                 writeChunk(g, c, chunk)
             } catch (t: Throwable) {
                 AppLogger.e("BLE 写入异常", t)
                 // An exception alone does not establish that Android rejected the chunk before sending.
                 if (offset == 0) onQueued()
-                writeSignal = null
+                link.writeSignal = null
                 return false
             }
             if (!accepted) {
                 AppLogger.w("BLE 分片未被接受（offset=$offset）")
-                writeSignal = null
+                link.writeSignal = null
                 return false
             }
             if (offset == 0) onQueued()
@@ -358,10 +525,10 @@ class BleController(private val context: Context) {
                 withTimeout(3_000L) { signal.await() }
             } catch (_: TimeoutCancellationException) {
                 AppLogger.w("BLE 分片写入超时（offset=$offset）")
-                writeSignal = null
+                link.writeSignal = null
                 return false
             }
-            writeSignal = null
+            link.writeSignal = null
             if (!ok) return false
 
             offset += len
@@ -394,26 +561,30 @@ class BleController(private val context: Context) {
     //  GATT 回调
     // ════════════════════════════════════════════
 
-    private val callback = object : BluetoothGattCallback() {
+    private fun callback(link: MeterGattLink) = object : BluetoothGattCallback() {
 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    AppLogger.i("BLE 已连接，开始发现服务")
-                    runCatching { g.discoverServices() }
+                    if (!link.beginDiscovery()) return
+                    WaterBleDiagnostics.event("connect", if (status == BluetoothGatt.GATT_SUCCESS) "connected" else "failed")
+                    val started = status == BluetoothGatt.GATT_SUCCESS && runCatching { g.discoverServices() }.getOrDefault(false)
+                    if (!started) link.finishSetup(BleConnectResult.Failed("蓝牙服务发现失败"))
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     AppLogger.w("BLE 已断开（status=$status）")
-                    ready = false
-                    notifySignal?.takeIf { !it.isCompleted }?.complete(false)
+                    WaterBleDiagnostics.event("disconnect", "callback")
+                    link.confirmDisconnected()
                 }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (link.phase != GattPhase.DISCOVERING) return
+            WaterBleDiagnostics.event("discovery", if (status == BluetoothGatt.GATT_SUCCESS) "discovered" else "failed")
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 AppLogger.w("BLE 服务发现失败 status=$status")
-                notifySignal?.takeIf { !it.isCompleted }?.complete(false)
+                link.finishSetup(BleConnectResult.Failed("蓝牙服务发现失败"))
                 return
             }
             val svc = g.getService(SERVICE_UUID)
@@ -423,31 +594,47 @@ class BleController(private val context: Context) {
                 // ⚠️ 这个分支很重要：设备连上了但没有水控服务 → **它根本不是水控表**。
                 // 上层会据此撤销「这台需要蓝牙」的标记，免得以后每次都白试。
                 AppLogger.w("BLE 未找到 FF00/FF01/FF02 特征——这台设备没有水控协议，不是蓝牙表")
-                sawNoService = true
-                notifySignal?.takeIf { !it.isCompleted }?.complete(false)
+                link.finishSetup(BleConnectResult.NoService)
                 return
             }
-            writeChar = write
-            runCatching { g.setCharacteristicNotification(notify, true) }
+            if (write.properties and BluetoothGattCharacteristic.PROPERTY_WRITE == 0) {
+                link.finishSetup(BleConnectResult.Failed("水表特征不支持带应答写入"))
+                return
+            }
+            val subscription = when {
+                notify.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0 -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                notify.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0 -> BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                else -> {
+                    link.finishSetup(BleConnectResult.Failed("水表特征不支持状态通知"))
+                    return
+                }
+            }
+            if (!link.beginSubscription()) return
+            WaterBleDiagnostics.event("subscribe", "requested")
+            link.writeChar = write
+            if (!runCatching { g.setCharacteristicNotification(notify, true) }.getOrDefault(false)) {
+                link.finishSetup(BleConnectResult.Failed("手机未能订阅水表通知"))
+                return
+            }
 
             val cccd = notify.getDescriptor(CCCD_UUID)
             if (cccd == null) {
                 AppLogger.w("BLE 未找到 CCCD 描述符")
-                notifySignal?.takeIf { !it.isCompleted }?.complete(false)
+                link.finishSetup(BleConnectResult.Failed("水表缺少蓝牙通知描述符"))
                 return
             }
-            runCatching {
+            val submitted = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    g.writeDescriptor(cccd, subscription) == android.bluetooth.BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    cccd.value = subscription
                     @Suppress("DEPRECATION")
                     g.writeDescriptor(cccd)
                 }
-            }.onFailure {
-                AppLogger.e("BLE 开启通知失败", it)
-                notifySignal?.takeIf { !it.isCompleted }?.complete(false)
+            }.getOrDefault(false)
+            if (!submitted) {
+                link.finishSetup(BleConnectResult.Failed("水表蓝牙通知开启失败"))
             }
         }
 
@@ -456,10 +643,11 @@ class BleController(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
-            val ok = status == BluetoothGatt.GATT_SUCCESS
-            ready = ok
-            AppLogger.i("BLE 通知开启${if (ok) "成功，可以发命令" else "失败 status=$status"}")
-            notifySignal?.takeIf { !it.isCompleted }?.complete(ok)
+            if (descriptor.uuid != CCCD_UUID || descriptor.characteristic.uuid != NOTIFY_UUID || descriptor.characteristic.service?.uuid != SERVICE_UUID) return
+            val result = if (status == BluetoothGatt.GATT_SUCCESS) BleConnectResult.Ready
+                else BleConnectResult.Failed("水表蓝牙通知开启失败")
+            WaterBleDiagnostics.event("subscribe", if (result == BleConnectResult.Ready) "ready" else "failed")
+            link.finishSetup(result)
         }
 
         override fun onCharacteristicWrite(
@@ -467,44 +655,22 @@ class BleController(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            writeSignal?.takeIf { !it.isCompleted }?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            if (characteristic === link.writeChar && link.phase == GattPhase.READY) {
+                link.writeSignal?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            }
         }
 
+        @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
         override fun onCharacteristicChanged(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
-            val bytes = characteristic.value ?: return
-            appendAndDispatch(bytes)
+            characteristic.value?.let { onCharacteristicChanged(g, characteristic, it) }
         }
-    }
 
-    /** 累积字节并按 `0x0A` 切出完整帧 */
-    private fun appendAndDispatch(bytes: ByteArray) {
-        val frames = mutableListOf<ByteArray>()
-        synchronized(rxBuf) {
-            rxBuf.write(bytes)
-            val all = rxBuf.toByteArray()
-            var start = 0
-            for (i in all.indices) {
-                if (all[i].toInt() and 0xFF == BleFrame.WIRE_END) {
-                    frames += all.copyOfRange(start, i + 1)
-                    start = i + 1
-                }
-            }
-            rxBuf.reset()
-            if (start < all.size) rxBuf.write(all, start, all.size - start)
-        }
-        for (f in frames) {
-            val frame = BleFrame.parseWire(f)
-            if (frame == null) {
-                AppLogger.w("BLE 收到非法帧：${BleFrame.toHex(f)}")
-                continue
-            }
-            val cmd = BleFrame.cmdOf(frame)
-            val payload = BleFrame.payloadOf(frame) ?: ByteArray(0)
-            AppLogger.i("BLE 收帧 cmd=0x${cmd.toString(16)} payload=${BleFrame.toHex(payload)}")
-            incoming.trySend(cmd to payload)
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            if (current !== link || characteristic.uuid != NOTIFY_UUID || characteristic.service?.uuid != SERVICE_UUID) return
+            if (link.receive(value) { code -> WaterBleDiagnostics.command(code, "notification") }) onStatusHint()
         }
     }
 }

@@ -92,6 +92,37 @@ class DeviceQueryParserTest {
         assertEquals("#600004808500000516\n", wire(0x85, byteArrayOf(0)))
     }
 
+    @Test fun onlyAFreshIdleReadingCanStart() {
+        val idle = DeviceQueryParser.parse(idle28)!!
+        val handshake = MeterHandshake()
+        handshake.observe(idle, 100)
+        assertEquals(MeterUse.IDLE, MeterUse.from(handshake.reading(200)))
+        assertEquals(MeterUse.UNVERIFIED, MeterUse.from(handshake.reading(10_101)))
+        assertEquals(MeterUse.FAULT, MeterUse.from(DeviceQueryParser.parse(idle28.copyOf().apply { this[20] = 1 })))
+        assertEquals(MeterUse.UNKNOWN, MeterUse.from(idle.copy(state = 5)))
+        assertEquals(MeterUse.PENDING_BILL, MeterUse.from(idle.copy(state = 6)))
+        handshake.invalidate()
+        assertNull(handshake.reading(200))
+    }
+
+    @Test fun reconstructsFragmentedStatusAfterUnrelatedOrDamagedNotifications() {
+        val reader = MeterNotifications()
+        val replies = mutableListOf<ByteArray>()
+        val onFrame: (Int, ByteArray) -> Unit = { cmd, data ->
+            if (cmd == BleController.CMD_QUERY) replies.add(data)
+        }
+        val valid = BleFrame.cmdToWire(BleController.CMD_QUERY, idle28)
+        val damaged = valid.copyOf().apply {
+            this[size - 4] = if (this[size - 4] == '0'.code.toByte()) '1'.code.toByte() else '0'.code.toByte()
+        }
+        val other = BleFrame.cmdToWire(0, byteArrayOf())
+        org.junit.Assert.assertTrue(reader.receive(ByteArray(600) { '0'.code.toByte() } + byteArrayOf(10), onFrame))
+        org.junit.Assert.assertTrue(reader.receive(other + damaged + valid.copyOfRange(0, 9), onFrame))
+        assertEquals(0, replies.size)
+        reader.receive(valid.copyOfRange(9, valid.size), onFrame)
+        org.junit.Assert.assertArrayEquals(idle28, replies.single())
+    }
+
     private fun wire(cmd: Int, data: ByteArray): String =
         String(BleFrame.cmdToWire(cmd, data), Charsets.US_ASCII)
 
