@@ -20,19 +20,20 @@ object NetworkModule {
 }
 
 class QzApiService {
-    fun <T> post(path: String, fields: Map<String, String>, type: Class<T>, requireStatus: Boolean = false): BaseResponse<T> {
-        val json = QuzhiManager.request("POST", path, fields)
+    fun <T> post(path: String, fields: Map<String, String>, type: Class<T>, requireStatus: Boolean = false,
+                 beforeWrite: (() -> Unit)? = null): BaseResponse<T> {
+        val json = QuzhiManager.request("POST", path, fields, beforeWrite)
         if (requireStatus && json.opt("success") !is Boolean) throw JSONException("计费响应缺少明确结果")
         val value = json.opt("data")?.takeIf { it != JSONObject.NULL }
         return BaseResponse(json.optBoolean("success"), if (value == null) null else Gson().fromJson(value.toString(), type), json.optInt("errorCode"), json.optString("errorMessage", "趣智校园未完成此操作"))
     }
 }
 
-suspend fun QzApiService.bluetoothRateOrderSafe(deviceId: String, macAddress: String, macType: String, bigTypeId: String, smallTypeId: String, protocolType: String, randomNumber: String, xfModel: String, signature: String, auth: Map<String, String>): BaseResponse<BleDownRateData> =
-    post("/order/downRate/bluetooth/rateOrder", auth + mapOf("deviceId" to deviceId, "macAddress" to macAddress, "macType" to macType, "bigTypeId" to bigTypeId, "smallTypeId" to smallTypeId, "protocolType" to protocolType, "randomNumber" to randomNumber, "xfModel" to xfModel, "signature" to signature), BleDownRateData::class.java, requireStatus = true)
+suspend fun QzApiService.bluetoothRateOrderSafe(deviceId: String, macAddress: String, macType: String, bigTypeId: String, smallTypeId: String, protocolType: String, randomNumber: String, xfModel: String, signature: String, auth: Map<String, String>, beforeWrite: () -> Unit): BaseResponse<BleDownRateData> =
+    post("/order/downRate/bluetooth/rateOrder", auth + mapOf("deviceId" to deviceId, "macAddress" to macAddress, "macType" to macType, "bigTypeId" to bigTypeId, "smallTypeId" to smallTypeId, "protocolType" to protocolType, "randomNumber" to randomNumber, "xfModel" to xfModel, "signature" to signature), BleDownRateData::class.java, requireStatus = true, beforeWrite = beforeWrite)
 
-suspend fun QzApiService.bluetoothUploadDataSafe(protocolType: String, randomNumber: String, xfData: String, signature: String, auth: Map<String, String>): BaseResponse<BleUploadData> =
-    post("/order/upload/bluetooth/data", auth + mapOf("protocolType" to protocolType, "randomNumber" to randomNumber, "xfData" to xfData, "signature" to signature), BleUploadData::class.java)
+suspend fun QzApiService.bluetoothUploadDataSafe(protocolType: String, randomNumber: String, xfData: String, signature: String, auth: Map<String, String>, beforeWrite: () -> Unit): BaseResponse<BleUploadData> =
+    post("/order/upload/bluetooth/data", auth + mapOf("protocolType" to protocolType, "randomNumber" to randomNumber, "xfData" to xfData, "signature" to signature), BleUploadData::class.java, beforeWrite = beforeWrite)
 
 suspend fun QzApiService.bluetoothFailOrderSafe(consumeDate: String, signature: String, auth: Map<String, String>): BaseResponse<Any> =
     post("/order/upload/bluetooth/fail", auth + mapOf("consumeDate" to consumeDate, "signature" to signature), Any::class.java)

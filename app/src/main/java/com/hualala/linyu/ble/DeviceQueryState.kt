@@ -33,7 +33,10 @@ data class DeviceQueryState(
     /** MAC 类型第 1 字节（设备大类）——`macType` 参数要用它，**不能自己猜** */
     val devType: Int,
     /** MAC 类型第 2 字节（设备小类）——同上 */
-    val a1: Int
+    val a1: Int,
+    /** Confirmed for the 28-byte layout; the long layout has no verified fault offset here. */
+    val fault: Int? = null,
+    val payloadSize: Int? = null
 )
 
 /**
@@ -62,7 +65,9 @@ internal object DeviceQueryParser {
                 randomNumber = BleFrame.toHex(payload.copyOfRange(21, 23)),
                 state = payload[19].toInt() and 0xFF,
                 devType = payload[23].toInt() and 0xFF,
-                a1 = payload[24].toInt() and 0xFF
+                a1 = payload[24].toInt() and 0xFF,
+                fault = payload[20].toInt() and 0xFF,
+                payloadSize = payload.size
             )
             // 长布局：保持本仓库原有行为不变。
             payload.size >= 31 -> DeviceQueryState(
@@ -70,7 +75,8 @@ internal object DeviceQueryParser {
                 randomNumber = BleFrame.toHex(payload.copyOfRange(24, 28)),
                 state = payload[28].toInt() and 0xFF,
                 devType = payload[29].toInt() and 0xFF,
-                a1 = payload[30].toInt() and 0xFF
+                a1 = payload[30].toInt() and 0xFF,
+                payloadSize = payload.size
             )
             // 其余长度没有可靠依据，宁可报未知也不要按错误的偏移去读。
             else -> null

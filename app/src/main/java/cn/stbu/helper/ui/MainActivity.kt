@@ -206,6 +206,8 @@ class MainActivity : Activity() {
             return
         }
         val dispatcher = when (method) {
+            // Let the WebView see a confirmed stop while the command worker is still settling.
+            "lifeStatus" -> java.util.concurrent.Executor { it.run() }
             "refreshHomeworkCourses" -> courseReader
             "lifeBills", "lifeRefresh" -> walletReader
             else -> worker
@@ -251,8 +253,8 @@ class MainActivity : Activity() {
                         runOnUiThread { startActivity(Intent(this, PortalActivity::class.java).putExtra("kind", "tasks").putExtra("url", url)) }; JSONObject()
                     }
                     "lifeStatus" -> QuzhiManager.pollStatus()
-                    "lifeLogin" -> QuzhiManager.login(args.getString("telephone"), args.getString("password"))
-                    "lifeLogout" -> QuzhiManager.logout()
+                    "lifeLogin" -> runBlocking { QuzhiManager.login(args.getString("telephone"), args.getString("password"), args.optBoolean("renew")) }
+                    "lifeLogout" -> runBlocking { QuzhiManager.logout() }
                     "lifeRefresh" -> QuzhiManager.refresh()
                     "lifeBills" -> QuzhiManager.bills(args.getString("month"))
                     "lifeConfirmReceipt" -> QuzhiManager.confirmReceipt(args.getString("id"))
@@ -260,7 +262,7 @@ class MainActivity : Activity() {
                     "lifeScan" -> runBlocking { QuzhiManager.scan() }
                     "lifeDevice" -> QuzhiManager.device(args.getString("mac"))
                     "lifeBindDevice" -> QuzhiManager.bindDevice(args.getString("mac"), args.getString("kind"))
-                    "lifeUnbindDevice" -> QuzhiManager.unbindDevice(args.getString("mac"))
+                    "lifeUnbindDevice" -> runBlocking { QuzhiManager.unbindDevice(args.getString("mac")) }
                     "lifeStart" -> runBlocking { QuzhiManager.start(args.getString("mac")) }
                     "lifeConfirmRateReview" -> runBlocking { QuzhiManager.confirmRateReview() }
                     "lifeConnect" -> runBlocking { QuzhiManager.connect(args.getString("mac")) }
