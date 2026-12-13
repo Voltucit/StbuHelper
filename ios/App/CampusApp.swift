@@ -132,7 +132,7 @@ final class CampusController: UIViewController, WKNavigationDelegate, UIDocument
     func resume() {
         academic.autoStart()
         academic.publishWidgets()
-        if ready { web.evaluateJavaScript("window.onNativeResume && window.onNativeResume()") }
+        if ready { web.evaluateJavaScript("window.onNativeResume && window.onNativeResume()", completionHandler: nil) }
     }
 
     func openWidget(_ url: URL) -> Bool {
@@ -213,7 +213,7 @@ final class CampusController: UIViewController, WKNavigationDelegate, UIDocument
         case "refreshHomeworkCourses":
             do { return try await academic.refreshCourses() }
             catch let error as LearningVerificationRequired {
-                if ready { web.evaluateJavaScript("window.onNativeResume && window.onNativeResume()") }
+                if ready { web.evaluateJavaScript("window.onNativeResume && window.onNativeResume()", completionHandler: nil) }
                 throw error
             }
         case "saveHomeworkTracking": return try academic.saveTracking(args)

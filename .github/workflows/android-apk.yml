@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       build_type:
-        description: APK build type
+        description: 'APK 类型（release 未配置签名时输出未签名包）'
         type: choice
         options:
           - debug
@@ -58,7 +58,14 @@ jobs:
               "keyAlias": "ANDROID_KEY_ALIAS",
               "keyPassword": "ANDROID_KEY_PASSWORD",
           }
-          for secret in ("ANDROID_KEYSTORE_BASE64", *signing_keys.values()):
+          secrets = ("ANDROID_KEYSTORE_BASE64", *signing_keys.values())
+          if not any(os.environ.get(key, "").strip() for key in secrets):
+              print("::warning::Release signing is not configured. Sign the unsigned APK locally before installing.")
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+                  print("UNSIGNED_RELEASE=true", file=env)
+              raise SystemExit(0)
+
+          for secret in secrets:
               if not os.environ.get(secret, "").strip():
                   raise SystemExit(f"::error::Missing GitHub Actions secret {secret}.")
 
@@ -84,12 +91,27 @@ jobs:
           PY
 
       - name: Build and verify APK
+        id: build
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
         run: |
+          artifact="StbuHelper-$BUILD_TYPE.apk"
           case "$BUILD_TYPE" in
             debug) task=publishDebug; apk_dir=app/Debug ;;
-            release) task=publishRelease; apk_dir=app/Release ;;
+            release)
+              if [[ "${UNSIGNED_RELEASE:-false}" == true ]]; then
+                bash ./gradlew :app:assembleRelease -x :app:requireReleaseSigning --no-daemon --console=plain
+                apk=app/build/outputs/apk/release/app-release-unsigned.apk
+                unzip -tq "$apk"
+                artifact=StbuHelper-release-unsigned.apk
+                cp -- "$apk" "$RUNNER_TEMP/$artifact"
+                echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+                echo "未签名 Release APK 需在本地签名后安装。" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              task=publishRelease
+              apk_dir=app/Release
+              ;;
             *) echo "::error::Unsupported build type."; exit 1 ;;
           esac
           bash ./gradlew ":app:$task" --no-daemon --console=plain
@@ -101,7 +123,8 @@ jobs:
             exit 1
           fi
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "${apks[0]}"
-          cp -- "${apks[0]}" "$RUNNER_TEMP/StbuHelper-$BUILD_TYPE.apk"
+          cp -- "${apks[0]}" "$RUNNER_TEMP/$artifact"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
 
       - name: Remove temporary signing files
         if: ${{ always() && inputs.build_type == 'release' }}
@@ -110,7 +133,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ runner.temp }}/StbuHelper-${{ inputs.build_type }}.apk
+          path: ${{ runner.temp }}/${{ steps.build.outputs.artifact }}
           archive: false
           if-no-files-found: error
           retention-days: 7
