@@ -7,6 +7,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val appVersionName = providers.gradleProperty("stbuVersionName").getOrElse(AppConfig.VERSION_NAME)
+
 val releaseKeys = Properties().apply {
     val localFile = rootProject.file("keystore.properties")
     if (localFile.isFile) localFile.inputStream().use { load(it) }
@@ -23,7 +25,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = AppConfig.VERSION_CODE
-        versionName = AppConfig.VERSION_NAME
+        versionName = appVersionName
         manifestPlaceholders["appName"] = AppConfig.APP_NAME
         manifestPlaceholders["appIcon"] = AppConfig.ICON_RESOURCE
     }
@@ -63,7 +65,7 @@ val requireReleaseSigning by tasks.registering {
 tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(requireReleaseSigning) }
 
 // Keep APK file names valid on Windows when the app name contains punctuation.
-val apkBaseName = "${AppConfig.APP_NAME}-${AppConfig.VERSION_NAME}"
+val apkBaseName = "${AppConfig.APP_NAME}-$appVersionName"
     .replace(Regex("""[\\/:*?"<>|]"""), "_")
 
 tasks.register<Copy>("publishDebug") {

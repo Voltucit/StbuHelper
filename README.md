@@ -28,24 +28,28 @@ Android 支持扫码绑定洗澡器和饮水机。开启蓝牙，选择设备，
 
 Android 输入时若键盘反复收起，可在「我的 → 设置」开启输入法兼容模式。vivo 和 iQOO 的 Android 16 及以上设备默认开启。
 
-## 发布 GitHub Release
+## GitHub Actions 构建与发布
 
-1. 在 [AppConfig.java](buildSrc/src/main/java/cn/stbu/config/AppConfig.java) 更新 `VERSION_NAME` 并递增 `VERSION_CODE`。在 [CHANGELOG.md](CHANGELOG.md) 顶部添加同版本的二级标题，例如 `## 0.4.7` 或 `## 0.4.7 - 2026-12-15`。正文用 `###` 分组，写到下一个二级标题为止。
-2. 将代码和更新日志一起推送到 GitHub，打开 **Actions → GitHub Release Draft → Run workflow**，选择要发布的分支。工作流只提取该版本的正文，并行打包 Android Release 和 iOS 侧载版。
-3. 从运行摘要打开草稿，核对说明和附件后点击 **Publish release**。例如版本 `0.4.7` 的标签是 `0.4.7`，标题是 `v0.4.7`。如果未配置 Android 签名，请在发布前将未签名 APK 替换成已签名的安装包。
+打开 **Actions → Build & Release → Run workflow**，选择分支和 `mode`。默认只构建 Android 调试包。
 
-工作流会保留已有的同版本草稿和正式发布。只想单独打包时，使用下方的工作流。
+| mode | 执行内容 |
+| --- | --- |
+| `apk-debug` | 构建 Android Debug APK |
+| `apk-release` | 构建 Android Release APK |
+| `ipa` | 构建 iOS 侧载 IPA，仅含主应用 |
+| `both` | 并行构建 Release APK 和侧载 IPA |
+| `draft` | 构建双端安装包，附到 GitHub Release 草稿，供你确认后发布 |
+| `publish` | 构建双端安装包，上传两个附件后直接公开发布 |
 
-## GitHub Actions 打包
+**版本标签可选。** `version_tag` 留空时使用 [AppConfig.java](buildSrc/src/main/java/cn/stbu/config/AppConfig.java) 的 `VERSION_NAME`。填写 `0.4.7` 或 `v0.4.7` 时，GitHub 标签保留输入格式，Release 标题为 `v0.4.7`，两端安装包版本均为 `0.4.7`。手填版本只对这次运行生效，不修改仓库文件和 Android 的 `VERSION_CODE`。
 
-在仓库的 **Actions** 选择工作流，点击 **Run workflow**。完成后从该次运行的 **Artifacts** 下载，文件保留 7 天。
+### 发布新版本
 
-| 工作流 | 选项 | 下载文件 |
-| --- | --- | --- |
-| Android APK | `debug` | `StbuHelper-debug.apk`，可直接安装 |
-| Android APK | `release`，配置了发布签名 | `StbuHelper-release.apk` |
-| Android APK | `release`，未配置签名 | `StbuHelper-release-unsigned.apk`，需在本地签名后安装 |
-| iOS Sideload IPA | 真机侧载 | `StbuHelper-Sideload.ipa`，仅含主应用 |
+1. 在 [CHANGELOG.md](CHANGELOG.md) 顶部添加对应版本的二级标题，例如 `## 0.4.7` 或 `## 0.4.7 - 2026-12-15`。正文用 `###` 分组。发布 Android 新版时记得递增 `VERSION_CODE`，将改动推送到 GitHub。
+2. 选择 `draft` 或 `publish`。工作流提取该版本标题下的正文，到下一个二级标题为止。缺少更新说明、构建失败或附件不全时会停止。已有同标签的草稿或正式发布会保留。
+3. 从运行摘要打开 Release。如果选了 `draft`，核对说明和附件后点击 **Publish release**。
+
+每次构建的安装包也可在运行详情的 **Artifacts** 下载，保留 7 天。未配置 Android 签名时，`publish` 会公开附上 `StbuHelper-release-unsigned.apk`，需要签名后安装。想在本地签名时，可选 `draft`，在草稿里替换 APK 后再发布。
 
 ### Android 发布签名
 
