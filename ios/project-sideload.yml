@@ -7,3 +7,5 @@ targets:
   StbuHelper:
     info:
       path: Config/SideloadInfo.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)

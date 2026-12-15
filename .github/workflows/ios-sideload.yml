@@ -1,6 +1,7 @@
 name: iOS Sideload IPA
 
 on:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -26,6 +27,7 @@ jobs:
       - name: Compile for iPhone
         working-directory: ios
         run: |
+          version=$(python3 ../tools/release-notes.py --version)
           xcodebuild \
             -project StbuHelperSideload.xcodeproj \
             -scheme StbuHelper \
@@ -33,9 +35,16 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/stbu-ios-build" \
+            MARKETING_VERSION="$version" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
+          plist="$RUNNER_TEMP/stbu-ios-build/Build/Products/Release-iphoneos/StbuHelper.app/Info.plist"
+          actual=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+          if [[ "$actual" != "$version" ]]; then
+            echo "::error::Expected iOS version $version, got $actual."
+            exit 1
+          fi
 
       - name: Package the IPA
         run: |

@@ -29,11 +29,15 @@ class QzApiService {
     }
 }
 
+// LinYu 3.2.2 的蓝牙订单兼容参数，仅用于费率、消费上传和失败上报。
+internal fun bleOrderAuth(auth: Map<String, String>): Map<String, String> =
+    auth + mapOf("phoneSystem" to "ios", "version" to "6.5.34")
+
 suspend fun QzApiService.bluetoothRateOrderSafe(deviceId: String, macAddress: String, macType: String, bigTypeId: String, smallTypeId: String, protocolType: String, randomNumber: String, xfModel: String, signature: String, auth: Map<String, String>, beforeWrite: () -> Unit): BaseResponse<BleDownRateData> =
-    post("/order/downRate/bluetooth/rateOrder", auth + mapOf("deviceId" to deviceId, "macAddress" to macAddress, "macType" to macType, "bigTypeId" to bigTypeId, "smallTypeId" to smallTypeId, "protocolType" to protocolType, "randomNumber" to randomNumber, "xfModel" to xfModel, "signature" to signature), BleDownRateData::class.java, requireStatus = true, beforeWrite = beforeWrite)
+    post("/order/downRate/bluetooth/rateOrder", bleOrderAuth(auth) + mapOf("deviceId" to deviceId, "macAddress" to macAddress, "macType" to macType, "bigTypeId" to bigTypeId, "smallTypeId" to smallTypeId, "protocolType" to protocolType, "randomNumber" to randomNumber, "xfModel" to xfModel, "signature" to signature), BleDownRateData::class.java, requireStatus = true, beforeWrite = beforeWrite)
 
 suspend fun QzApiService.bluetoothUploadDataSafe(protocolType: String, randomNumber: String, xfData: String, signature: String, auth: Map<String, String>, beforeWrite: () -> Unit): BaseResponse<BleUploadData> =
-    post("/order/upload/bluetooth/data", auth + mapOf("protocolType" to protocolType, "randomNumber" to randomNumber, "xfData" to xfData, "signature" to signature), BleUploadData::class.java, beforeWrite = beforeWrite)
+    post("/order/upload/bluetooth/data", bleOrderAuth(auth) + mapOf("protocolType" to protocolType, "randomNumber" to randomNumber, "xfData" to xfData, "signature" to signature), BleUploadData::class.java, beforeWrite = beforeWrite)
 
 suspend fun QzApiService.bluetoothFailOrderSafe(consumeDate: String, signature: String, auth: Map<String, String>): BaseResponse<Any> =
-    post("/order/upload/bluetooth/fail", auth + mapOf("consumeDate" to consumeDate, "signature" to signature), Any::class.java)
+    post("/order/upload/bluetooth/fail", bleOrderAuth(auth) + mapOf("consumeDate" to consumeDate, "signature" to signature), Any::class.java)

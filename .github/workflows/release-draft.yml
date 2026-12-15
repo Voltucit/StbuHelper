@@ -1,0 +1,102 @@
+name: GitHub Release Draft
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stbu-release-draft
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Read CHANGELOG
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.notes.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Extract notes for the app version
+        id: notes
+        run: |
+          version=$(python3 tools/release-notes.py --version)
+          python3 tools/release-notes.py > "$RUNNER_TEMP/release-notes.md"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "## v$version" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/release-notes.md
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    needs: prepare
+    uses: ./.github/workflows/android-apk.yml
+    with:
+      build_type: release
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+  ios:
+    needs: prepare
+    uses: ./.github/workflows/ios-sideload.yml
+
+  draft:
+    name: Create release draft
+    needs: [prepare, android, ios]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+          skip-decompress: true
+
+      - name: Attach APK and IPA to the draft
+        working-directory: packages
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          apks=(StbuHelper-release*.apk)
+          ipa=StbuHelper-Sideload.ipa
+          if [[ ${#apks[@]} -ne 1 || ! -s "${apks[0]}" || ! -s "$ipa" || ! -s release-notes.md ]]; then
+            echo "::error::Expected one Release APK, one IPA and release-notes.md."
+            exit 1
+          fi
+
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$VERSION" '.[] | select(.tag_name == $tag) | .html_url')
+          if [[ -n "$existing" ]]; then
+            echo "::error::A release or draft already exists for $VERSION. See $existing"
+            exit 1
+          fi
+          tag_sha=$(gh api --paginate "repos/$GH_REPO/tags?per_page=100" |
+            jq -r --arg tag "$VERSION" '.[] | select(.name == $tag) | .commit.sha')
+          if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $VERSION points to a different commit."
+            exit 1
+          fi
+
+          url=$(gh release create "$VERSION" --draft --target "$GITHUB_SHA" \
+            --title "v$VERSION" --notes-file release-notes.md "${apks[0]}" "$ipa")
+          echo "[查看 v$VERSION 发布草稿]($url)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${apks[0]}" == StbuHelper-release-unsigned.apk ]]; then
+            echo "Android APK 尚未签名。发布前可在草稿中替换为本地签名包。" >> "$GITHUB_STEP_SUMMARY"
+          fi

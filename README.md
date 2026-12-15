@@ -4,6 +4,8 @@
 
 支持 Android 8.0+ 和 iOS 16+。手机直连学校教务系统、学习通和趣智校园。
 
+[更新日志](CHANGELOG.md)
+
 ## 快速上手
 
 1. 在「我的」连接学校账号，下拉刷新课表，查看整学期课程、考试和成绩。手动添加的课程会保留。
@@ -25,6 +27,14 @@ Android 支持扫码绑定洗澡器和饮水机。开启蓝牙，选择设备，
 各平台独立登录，有效会话保存在手机上。Android 使用 Keystore 保护保存的凭据，iOS 使用钥匙串保存会话。学习通接入为只读。导出的学习数据备份不含密码、登录令牌或 Cookie。
 
 Android 输入时若键盘反复收起，可在「我的 → 设置」开启输入法兼容模式。vivo 和 iQOO 的 Android 16 及以上设备默认开启。
+
+## 发布 GitHub Release
+
+1. 在 [AppConfig.java](buildSrc/src/main/java/cn/stbu/config/AppConfig.java) 更新 `VERSION_NAME` 并递增 `VERSION_CODE`。在 [CHANGELOG.md](CHANGELOG.md) 顶部添加同版本的二级标题，例如 `## 0.4.7` 或 `## 0.4.7 - 2026-12-15`。正文用 `###` 分组，写到下一个二级标题为止。
+2. 将代码和更新日志一起推送到 GitHub，打开 **Actions → GitHub Release Draft → Run workflow**，选择要发布的分支。工作流只提取该版本的正文，并行打包 Android Release 和 iOS 侧载版。
+3. 从运行摘要打开草稿，核对说明和附件后点击 **Publish release**。例如版本 `0.4.7` 的标签是 `0.4.7`，标题是 `v0.4.7`。如果未配置 Android 签名，请在发布前将未签名 APK 替换成已签名的安装包。
+
+工作流会保留已有的同版本草稿和正式发布。只想单独打包时，使用下方的工作流。
 
 ## GitHub Actions 打包
 
