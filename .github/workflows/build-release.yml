@@ -87,9 +87,30 @@ jobs:
 
       - name: Check Android SDK
         run: |
-          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
-            sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$tools/aapt2" || ! -x "$tools/apksigner" ]]; then
+            manager=$(command -v sdkmanager || true)
+            if [[ -z "$manager" ]]; then
+              for candidate in "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager; do
+                if [[ -x "$candidate" ]]; then
+                  manager="$candidate"
+                  break
+                fi
+              done
+            fi
+            if [[ -z "$manager" ]]; then
+              echo "::error::Android SDK 35 is incomplete and sdkmanager is unavailable."
+              exit 1
+            fi
+            "$manager" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
           fi
+          for tool in aapt2 apksigner; do
+            if [[ ! -x "$tools/$tool" ]]; then
+              echo "::error::Missing Android SDK tool: $tools/$tool"
+              exit 1
+            fi
+          done
+          echo "STBU_BUILD_TOOLS=$tools" >> "$GITHUB_ENV"
 
       - name: Prepare release signing
         if: env.BUILD_TYPE == 'release'
@@ -166,10 +187,15 @@ jobs:
               exit 1
             fi
             apk="${apks[0]}"
-            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+            "$STBU_BUILD_TOOLS/apksigner" verify "$apk"
           fi
           unzip -tq "$apk"
-          actual=$(apkanalyzer manifest version-name "$apk")
+          badging=$("$STBU_BUILD_TOOLS/aapt2" dump badging "$apk")
+          actual=$(sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" <<< "$badging")
+          if [[ -z "$actual" ]]; then
+            echo "::error::Could not read versionName from $apk using aapt2."
+            exit 1
+          fi
           if [[ "$actual" != "$APP_VERSION" ]]; then
             echo "::error::Expected Android version $APP_VERSION, got $actual."
             exit 1
