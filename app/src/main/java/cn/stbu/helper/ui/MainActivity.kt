@@ -11,6 +11,7 @@ import cn.stbu.helper.backend.life.DeviceQr
 import cn.stbu.helper.backend.life.QuzhiManager
 import cn.stbu.helper.backend.security.CredentialVault
 import cn.stbu.helper.backend.settings.AppPreferences
+import cn.stbu.helper.backend.settings.AppUpdates
 import cn.stbu.helper.backend.settings.BackgroundStore
 import cn.stbu.helper.backend.storage.LocalRepository
 import cn.stbu.helper.backend.storage.CacheMaintenance
@@ -31,6 +32,8 @@ import android.widget.FrameLayout
 import androidx.webkit.WebViewAssetLoader
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.runBlocking
 import com.google.zxing.integration.android.IntentIntegrator
 
@@ -128,6 +131,18 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (method == "openAppRelease") {
+            runOnUiThread {
+                val response = try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(AppUpdates.RELEASE_PAGE)).addCategory(Intent.CATEGORY_BROWSABLE))
+                    JSONObject().put("ok", true).put("data", JSONObject())
+                } catch (_: Exception) {
+                    JSONObject().put("ok", false).put("error", "无法打开 GitHub 发布页")
+                }
+                scannerReply(id, response)
+            }
+            return
+        }
         if (method == "lifeRecharge") {
             runOnUiThread {
                 val response = try {
@@ -208,6 +223,7 @@ class MainActivity : Activity() {
         val dispatcher = when (method) {
             // Let the WebView see a confirmed stop while the command worker is still settling.
             "lifeStatus" -> java.util.concurrent.Executor { it.run() }
+            "checkAppUpdate" -> Dispatchers.IO.asExecutor()
             "refreshHomeworkCourses" -> courseReader
             "lifeBills", "lifeRefresh" -> walletReader
             else -> worker
@@ -220,6 +236,7 @@ class MainActivity : Activity() {
                         .put("app", JSONObject().put("name", applicationInfo.loadLabel(packageManager).toString()).put("versionName", BuildConfig.VERSION_NAME).put("versionCode", BuildConfig.VERSION_CODE))
                         .put("preferences", appPreferences.read())
                         .put("academic", AcademicSession(this).status()).put("sync", AcademicSync.state()).put("reminders", HomeworkReminders.status(this)).put("tracking", HomeworkTracking(this).status()).put("launchPage", launchPage).also { launchPage = "" }
+                    "checkAppUpdate" -> AppUpdates.checkIfDue(applicationContext)
                     "loginProfile" -> {
                         val provider = args.getString("provider"); require(provider in setOf("school", "learning"))
                         val saved = runCatching { vault.readJson(InlineLogin.bucket(provider)) }.getOrNull()

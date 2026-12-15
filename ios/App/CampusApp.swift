@@ -171,6 +171,13 @@ final class CampusController: UIViewController, WKNavigationDelegate, UIDocument
                 "versionName": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
             ], "preferences": store.preferences, "academic": academic.accounts, "sync": academic.state,
                 "tracking": academic.trackingStatus(), "reminders": reminders, "launchPage": page] as Object
+        case "checkAppUpdate":
+            return try await AppUpdates.checkIfDue(settings: store.settings)
+        case "openAppRelease":
+            guard await UIApplication.shared.open(AppUpdates.releasePage) else {
+                throw AppError("无法打开 GitHub 发布页")
+            }
+            return Object()
         case "saveAppPreferences":
             let result = store.savePreferences(args)
             appearance()

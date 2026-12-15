@@ -17,7 +17,7 @@ window.onNativeBack = () => {
   window.scrollTo(0, 0);
   return true;
 };
-window.onNativeResume = async () => { try { const wasUsing = !!life.active; applyBoot(await Native.call('bootstrap')); const returned = await refreshAfterRecharge(); if (!returned && wasUsing && !life.active && life.connected) { try { await lifeRefresh(true); } catch (_) { lifeSnapshot = null; render(); } } } catch (error) { toast(error.message); } };
+window.onNativeResume = async () => { try { const wasUsing = !!life.active; applyBoot(await Native.call('bootstrap')); void AppUpdates.check(); const returned = await refreshAfterRecharge(); if (!returned && wasUsing && !life.active && life.connected) { try { await lifeRefresh(true); } catch (_) { lifeSnapshot = null; render(); } } } catch (error) { toast(error.message); } };
 window.onNotificationRoute = page => {
   if (!['week', 'tasks'].includes(page) || receiptConfirmationRequired) return false;
   if ($('sheet').open) closeSheet();
@@ -25,6 +25,6 @@ window.onNotificationRoute = page => {
   else { route = 'study'; studyTab = 'tasks'; render(); window.scrollTo(0, 0); }
   return true;
 };
-(async () => { try { applyBoot(await Native.call('bootstrap')); week = currentWeek(); render(); await refreshAfterRecharge(); } catch (error) { $('page-content').textContent = error.message; } })();
+(async () => { try { applyBoot(await Native.call('bootstrap')); week = currentWeek(); render(); void AppUpdates.check(); await refreshAfterRecharge(); } catch (error) { $('page-content').textContent = error.message; } })();
 
 document.addEventListener('visibilitychange', () => { if (document.hidden) { clearTimeout(contentRefresh); clearTimeout(syncPoll); } else if (booted) { render(); if (syncState.running) pollSync(); } });

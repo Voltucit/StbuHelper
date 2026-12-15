@@ -6,7 +6,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.2"
+    MARKETING_VERSION: "0.4.7"
     CURRENT_PROJECT_VERSION: "2"
     STBU_BUNDLE_ID: cn.stbu.helper
 packages:
@@ -30,6 +30,7 @@ targets:
       path: Config/AppInfo.plist
       properties:
         CFBundleDisplayName: 川工商小助手
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         UILaunchScreen: {}
     settings:
       base:

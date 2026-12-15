@@ -24,6 +24,7 @@ targets:
       path: Config/WidgetInfo.plist
       properties:
         CFBundleDisplayName: 川工商小助手组件
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         StbuAppGroup: $(STBU_APP_GROUP)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension

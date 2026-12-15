@@ -6,6 +6,8 @@
 
 [更新日志](CHANGELOG.md)
 
+打开应用或返回前台时，手机每 24 小时最多向 GitHub 查询一次最新正式版。发现新版本后，点击「查看更新」可前往 [GitHub Release](https://github.com/Voltucit/StbuHelper/releases/latest) 查看说明并手动下载。应用不会自动下载或安装更新。
+
 ## 快速上手
 
 1. 在「我的」连接学校账号，下拉刷新课表，查看整学期课程、考试和成绩。手动添加的课程会保留。
